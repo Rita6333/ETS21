@@ -74,6 +74,11 @@ internal static partial class Program
             ("missing and unsupported games use slower polling", DisconnectedRefreshBacksOff),
             ("closing during a read defers disposal without updating the window", ClosingRefreshDefersDisposal),
             ("applying during a read refreshes the resulting environment", PostWriteRefreshIsFresh),
+            ("day, night and restore keep the actual game clock independent", EnvironmentCycle),
+            ("unconfirmed changes and failed restores show a visible warning", EnvironmentMismatch),
+            ("a failed environment operation can be retried", EnvironmentRetry),
+            ("queued environment changes cannot target a restarted game", GameRestartDuringChange),
+            ("closing drops queued environment changes", CloseDuringChange),
         ];
 
         var failures = 0;
@@ -270,7 +275,7 @@ internal static partial class Program
         Equal(0, f.Service.AppliedMinutes.Count, "drag must not commit before release");
         f.Window.MouseUp(f.At(.8), MouseButton.Left);
         f.WaitForApply();
-        Near(1439 * .8, f.Slider.Value, "final release position was not used");
+        Near(Math.Round(1439 * .8), f.Slider.Value, "final release position was not used");
         Equal((int)Math.Round(1439 * .8), f.Service.AppliedMinutes.Single(), "wrong minute committed");
         var releasedValue = f.Slider.Value;
         f.Window.MouseMove(f.At(.1));
@@ -432,7 +437,7 @@ internal static partial class Program
         public Fixture(bool useMinimumSize = false)
         {
             _updateClient = new HttpClient(UpdateHandler);
-            Window = new MainWindow([], new UpdateService(_updateClient, _updateDirectory, new Version(1, 1, 5)));
+            Window = new MainWindow([], new UpdateService(_updateClient, _updateDirectory));
             Service = GameTimeService.Latest;
             if (useMinimumSize)
             {
@@ -466,7 +471,9 @@ internal static partial class Program
             }
         }
 
-        public void WaitForApply() => WaitFor(() => Service.AppliedMinutes.Count > 0, "release never applied selection");
+        public void WaitForApply() => WaitFor(() => Service.AppliedMinutes.TryPeek(out var minute) &&
+            Window.FindControl<TextBlock>("EnvironmentText")!.Text == $"环境：已锁定 {minute / 60:00}:{minute % 60:00}",
+            "release never applied selection");
 
         public void Dispose()
         {

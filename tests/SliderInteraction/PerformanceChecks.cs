@@ -1,4 +1,5 @@
 using System.Reflection;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
 using ETS2DayNightModern;
@@ -175,5 +176,80 @@ internal static partial class Program
             WaitFor(() => fixture.Service.ActiveProbes == 0, "post-write test probe did not stop");
             fixture.Service.ProbeHandler = null;
         }
+    }
+
+    private static void EnvironmentCycle(Fixture f)
+    {
+        var clock = f.Window.FindControl<TextBlock>("GameTimeText")!;
+        var environment = f.Window.FindControl<TextBlock>("EnvironmentText")!;
+        f.Service.State = f.Service.State with { GameMinute = 495 };
+        WaitForRefresh(RefreshWindow(f));
+        foreach (var (button, expected) in new[] {
+            ("PresetDay", "环境：已锁定 12:00"), ("PresetNight", "环境：已锁定 23:00"), ("RestoreButton", "环境：原样") })
+        {
+            Click(f, button);
+            WaitFor(() => environment.Text == expected, $"{button} did not update environment");
+            if (clock.Text != "08:15" || f.Window.FindControl<Border>("InlineMessage")!.IsVisible)
+                throw new InvalidOperationException($"{button} changed the clock or reported an error");
+        }
+        Near(495, f.Slider.Value, "restoring did not follow the actual clock");
+    }
+
+    private static void EnvironmentMismatch(Fixture f)
+    {
+        RefreshTimer(f).Stop();
+        f.Service.State = f.Service.State with { EnvironmentMinute = 720 };
+        WaitForRefresh(RefreshWindow(f));
+        f.Service.ChangeHandler = _ => new(true, "ignored change");
+        var warning = f.Window.FindControl<Border>("InlineMessage")!;
+        var text = f.Window.FindControl<TextBlock>("InlineMessageText")!;
+        Click(f, "PresetNight");
+        WaitFor(() => warning.IsVisible && text.Text!.Contains("23:00"), "missing lock mismatch warning");
+        f.Window.UpdateLayout();
+        var top = warning.TranslatePoint(default, f.Window)!.Value.Y;
+        if (top < 0 || top + warning.Bounds.Height > f.Window.Bounds.Height || warning.Bounds.Height == 0)
+            throw new InvalidOperationException("the error message is outside the visible window");
+        Near(720, f.Slider.Value, "unconfirmed selection was left on the slider");
+        Click(f, "RestoreButton");
+        WaitFor(() => warning.IsVisible && text.Text!.Contains("恢复"), "missing restore mismatch warning");
+    }
+
+    private static void EnvironmentRetry(Fixture f)
+    {
+        f.Service.ChangeHandler = _ => throw new InvalidOperationException("simulated failure");
+        Click(f, "PresetDay");
+        var warning = f.Window.FindControl<Border>("InlineMessage")!;
+        WaitFor(() => warning.IsVisible && f.Window.FindControl<TextBlock>("InlineMessageText")!
+            .Text!.Contains("simulated failure"), "change failure was not displayed");
+        f.Service.ChangeHandler = null;
+        Click(f, "PresetNight");
+        WaitFor(() => !warning.IsVisible &&
+            f.Window.FindControl<TextBlock>("EnvironmentText")!.Text == "环境：已锁定 23:00", "retry failed");
+    }
+
+    private static void GameRestartDuringChange(Fixture f) => QueuedChange(f, close: false);
+    private static void CloseDuringChange(Fixture f) => QueuedChange(f, close: true);
+
+    private static void QueuedChange(Fixture f, bool close)
+    {
+        RefreshTimer(f).Stop();
+        using var release = new ManualResetEventSlim();
+        f.Service.ChangeHandler = _ => new(release.Wait(TimeSpan.FromSeconds(5)), "blocked change");
+        try
+        {
+            Click(f, "PresetDay");
+            WaitFor(() => f.Service.AppliedMinutes.Count == 1, "first change did not start");
+            Click(f, "PresetNight");
+            if (close) f.Window.Close();
+            else f.Service.State = f.Service.State with { Pid = 2 };
+            Equal(0, f.Service.DisposeCount, "service disposed during change");
+        }
+        finally { release.Set(); }
+        if (close)
+            WaitFor(() => f.Service.DisposeCount == 1, "closing never disposed the service");
+        else
+            WaitFor(() => f.Window.FindControl<TextBlock>("InlineMessageText")!.Text?.Contains("重新选择") == true,
+                "queued request was not rejected");
+        Equal(1, f.Service.AppliedMinutes.Count, "queued change reached a closed or restarted game");
     }
 }

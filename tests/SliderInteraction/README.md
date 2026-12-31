@@ -6,7 +6,7 @@ the real input system, including track buttons, thumb, capture and routed events
 The game service and elevation helper are substitutes: no game process is read or
 written, and no desktop window is created.
 
-The 31 scenarios cover slider capture/release behavior, the update overlay and the custom title bar:
+The 36 scenarios cover slider capture/release behavior, the update overlay and the custom title bar:
 maximize/restore state and labels, title-bar double click, fixed-size behavior,
 minimize, close and Alt+F4. Native window movement, resize borders and the Windows
 system menu use the platform API and are not simulated by the headless runner.
@@ -22,6 +22,8 @@ the closed window. They also verify that minimizing or hiding pauses polling,
 restoring refreshes immediately, and unavailable games use a slower polling interval.
 An apply performed during an existing read must perform a fresh read afterward,
 so the displayed environment reflects the completed operation.
+Preset and restore checks keep the clock independent, simulate ignored changes and
+exceptions, and verify that closing or restarting the game drops queued requests.
 
 Run from the workspace root:
 

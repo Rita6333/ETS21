@@ -89,9 +89,13 @@ public partial class MainWindow : Window
             _windowClosed = true;
             EndSliderDrag();
             _timer.Stop();
-            // A read already in progress still owns the cached process handle.
+            await _operationGate.WaitAsync();
             try { if (_refreshTask is not null) await _refreshTask; }
-            finally { _service.Dispose(); }
+            finally
+            {
+                _service.Dispose();
+                _operationGate.Release();
+            }
         };
     }
 
@@ -208,10 +212,16 @@ public partial class MainWindow : Window
         _state = state;
         if (previous.GameMinute != state.GameMinute)
             GameTimeText.Text = state.GameMinute >= 0 ? FormatMinute(state.GameMinute) : "--:--";
-        if (previous.EnvironmentMinute != state.EnvironmentMinute || previous.Alive != state.Alive)
-            EnvironmentText.Text = state.EnvironmentMinute >= 0
-                ? $"环境：已锁定 {FormatMinute(state.EnvironmentMinute)}"
-                : state.Alive ? "环境：原样" : "环境：—";
+        if (previous.EnvironmentMinute != state.EnvironmentMinute || previous.Alive != state.Alive ||
+            previous.Patchable != state.Patchable || previous.AccessDenied != state.AccessDenied)
+            EnvironmentText.Text = state switch
+            {
+                { Alive: false } => "环境：—",
+                { AccessDenied: true } => "环境：访问受限",
+                { Patchable: false } => "环境：未识别",
+                { EnvironmentMinute: < 0 } => "环境：原样",
+                _ => $"环境：已锁定 {FormatMinute(state.EnvironmentMinute)}"
+            };
         if (_sliderPointer is null)
         {
             var value = state.EnvironmentMinute >= 0 ? state.EnvironmentMinute : state.GameMinute;
@@ -326,53 +336,54 @@ public partial class MainWindow : Window
         await ApplyAsync(minute);
     }
 
-    private async void Restore_Click(object? sender, RoutedEventArgs e)
-    {
-        if (_state.Alive && _state.AccessDenied && OperatingSystem.IsWindows() && !Elevation.IsAdministrator())
-        {
-            EnsureAdministrator("--restore");
-            return;
-        }
-        if (!_state.Alive || !_state.Patchable)
-        {
-            SetStatus("请先启动支持的 ETS2 版本。", "#DEBB7D");
-            return;
-        }
-        if (!EnsureAdministrator("--restore")) return;
-        await _operationGate.WaitAsync();
-        try
-        {
-            SetStatus("正在恢复游戏原始代码…", "#A09DA7");
-            var result = await Task.Run(() => _service.Restore(_state));
-            SetStatus(result.Message, result.Success ? "#71D5A5" : "#EF999E");
-            await RefreshAfterOperationAsync();
-        }
-        finally
-        {
-            _operationGate.Release();
-        }
-    }
+    private async void Restore_Click(object? sender, RoutedEventArgs e) => await ChangeEnvironmentAsync(null);
 
-    private async Task ApplyAsync(int minute)
+    private Task ApplyAsync(int minute) => ChangeEnvironmentAsync(minute);
+
+    private bool IsCurrentGame(GameState target) =>
+        _state.Alive && _state.Patchable && _state.Pid == target.Pid && _state.ExeBase == target.ExeBase &&
+        _state.EnvironmentRefreshRva == target.EnvironmentRefreshRva;
+
+    private async Task ChangeEnvironmentAsync(int? minute)
     {
-        if (_state.Alive && _state.AccessDenied && OperatingSystem.IsWindows() && !Elevation.IsAdministrator())
-        {
-            EnsureAdministrator($"--apply {minute}");
-            return;
-        }
-        if (!_state.Alive || !_state.Patchable)
-        {
-            SetStatus("请先启动支持的 ETS2 版本。", "#DEBB7D");
-            return;
-        }
-        if (!EnsureAdministrator($"--apply {minute}")) return;
+        var target = _state;
         await _operationGate.WaitAsync();
         try
         {
-            SetStatus("正在切换环境…", "#A09DA7");
-            var result = await Task.Run(() => _service.Apply(_state, minute));
-            SetStatus(result.Message, result.Success ? "#71D5A5" : "#EF999E");
+            if (_windowClosed) return;
+            var arguments = minute.HasValue ? $"--apply {minute.Value}" : "--restore";
+            if (target.Alive && target.AccessDenied && OperatingSystem.IsWindows() && !Elevation.IsAdministrator())
+            {
+                EnsureAdministrator(arguments);
+                return;
+            }
+            if (!target.Patchable || !IsCurrentGame(target))
+            {
+                SetStatus(!target.Alive ? "请先启动 ETS2。" :
+                    target.AccessDenied ? "无法访问 ETS2，请检查游戏和工具的运行权限。" :
+                    !target.Patchable ? "已检测到 ETS2，暂时无法识别环境时间。请进入游戏后重试。" :
+                    "游戏连接已改变，请重新选择时间。", "#DEBB7D");
+                return;
+            }
+            if (!EnsureAdministrator(arguments)) return;
+
+            InlineMessage.IsVisible = false;
+            var result = await Task.Run(() => minute.HasValue
+                ? _service.Apply(target, minute.Value) : _service.Restore(target));
+            if (_windowClosed) return;
             await RefreshAfterOperationAsync();
+            if (_windowClosed) return;
+            if (!result.Success)
+                SetStatus(result.Message, "#EF999E");
+            else if (!IsCurrentGame(target))
+                SetStatus("游戏连接已改变，无法确认切换结果。", "#DEBB7D");
+            else if (_state.EnvironmentMinute != (minute ?? -1))
+                SetStatus(minute.HasValue ? $"未能锁定到 {FormatMinute(minute.Value)}，请重试。" :
+                    "环境仍处于锁定状态，恢复原样失败。", "#EF999E");
+        }
+        catch (Exception error)
+        {
+            if (!_windowClosed) SetStatus($"切换环境失败，{error.Message}", "#EF999E");
         }
         finally
         {
@@ -383,8 +394,7 @@ public partial class MainWindow : Window
     private void SetStatus(string message, string color)
     {
         var version = ++_messageVersion;
-        InlineMessage.IsVisible = color is "#EF999E" or "#DEBB7D";
-        if (!InlineMessage.IsVisible) return;
+        InlineMessage.IsVisible = true;
         InlineMessageText.Text = message;
         InlineMessageText.Foreground = new SolidColorBrush(Color.Parse(color));
         DispatcherTimer.RunOnce(() =>
@@ -415,7 +425,7 @@ public partial class MainWindow : Window
         {
             if (string.Equals(_startupArgs[i], "--restore", StringComparison.OrdinalIgnoreCase))
             {
-                Restore_Click(null, new RoutedEventArgs());
+                await ChangeEnvironmentAsync(null);
                 return;
             }
             if (string.Equals(_startupArgs[i], "--apply", StringComparison.OrdinalIgnoreCase) &&

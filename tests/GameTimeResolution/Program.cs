@@ -16,17 +16,25 @@ internal static class Program
 
     private static int Main(string[] args)
     {
-        if (!OperatingSystem.IsWindows() || IntPtr.Size != 8)
+        var portable = args.Length > 0 && args[0] == "--portable";
+        if (!portable && (!OperatingSystem.IsWindows() || IntPtr.Size != 8))
         {
-            Console.Error.WriteLine("These native-memory regression checks require Windows x64.");
+            Console.Error.WriteLine("Native checks require Windows x64. Use --portable for layout and interop checks.");
             return 2;
         }
 
         if (args.Length > 0 && args[0] == "--benchmark")
             return Benchmark();
 
-        (string Name, Action Run)[] tests =
+        (string Name, Action Run)[] portableTests =
         [
+            ("1.62.4.2s resolves moved environment and clock before and after switching", UpdatedLayout),
+            ("1.62.4.2s rejects an altered refresh anchor", AlteredRefresh),
+            ("Windows write byte counts have native width", NativeWriteCounts),
+        ];
+        (string Name, Action Run)[] nativeTests =
+        [
+            ("1.62.4.2s falls back to its verified layout when scanning is unavailable", UpdatedFallback),
             ("minor update moves the clock global without moving the known refresh site", MovedClockGlobal),
             ("patched environment still resolves the independent real-time clock", PatchedEnvironment),
             ("cached clock survives an empty world pointer and later recovers", CachedClockRecovery),
@@ -39,7 +47,8 @@ internal static class Program
             ("closing during concurrent probes releases the read session safely", ConcurrentDispose),
         ];
 
-        if (args.Length > 0)
+        var tests = portable ? portableTests : portableTests.Concat(nativeTests).ToArray();
+        if (!portable && args.Length > 0)
             tests = tests.Where(test => test.Name.Contains(args[0], StringComparison.OrdinalIgnoreCase)).ToArray();
 
         var failed = 0;
@@ -87,6 +96,60 @@ internal static class Program
         Console.WriteLine($"Cached native clock: {count} samples, {stopwatch.Elapsed.TotalMilliseconds:F2} ms, " +
             $"{allocated} managed bytes ({allocated / count} bytes/sample). Only this process's allocated memory was read.");
         return 0;
+    }
+
+    // Both sites moved in the win_x64 1.62.4.2s build (rev. 25ba9cb527ff).
+    private const uint UpdatedRefresh = 0x4F1776;
+    private const uint UpdatedClockAnchor = 0x73F72C;
+    private const uint UpdatedClock = 0x3717168;
+
+    private static void UpdatedLayout()
+    {
+        using var image = new FakeImage(updated: true);
+        var makePatch = typeof(GameTimeService).GetMethod("MakePatch", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<int, byte[]>>();
+        var original = image.Read(UpdatedRefresh, 7);
+        foreach (var minute in new[] { -1, 720, 1380, 0, 1439, -1 })
+        {
+            image.Write(UpdatedRefresh, minute < 0 ? original : makePatch(minute));
+            True(GameTimeService.TryScanImageLayout(image.Read(0, 0x1000), image.Size, image.Read,
+                out var layout, out var actual), "could not resolve updated image");
+            Equal((nuint)UpdatedRefresh, layout.EnvironmentRefreshRva, "incorrect environment location");
+            Equal((nuint)UpdatedClock, layout.GameObjectRva, "incorrect clock location");
+            True(layout.RequirePostAnchor, "missing refresh validation");
+            Equal(minute, actual, "wrong environment state");
+        }
+    }
+
+    private static void AlteredRefresh()
+    {
+        using var image = new FakeImage(updated: true);
+        image.Write(UpdatedRefresh + 7, [0]);
+        True(!GameTimeService.TryScanImageLayout(image.Read(0, 0x1000), image.Size, image.Read,
+            out _, out _), "changed environment code was accepted");
+    }
+
+    private static void NativeWriteCounts()
+    {
+        var parameters = typeof(GameTimeService).GetMethod("WriteProcessMemory",
+            BindingFlags.Static | BindingFlags.NonPublic)!.GetParameters();
+        True(parameters[3].ParameterType == typeof(nuint), "nSize is not SIZE_T");
+        True(parameters[4].IsOut && parameters[4].ParameterType == typeof(nuint).MakeByRefType(),
+            "the native API writes a pointer-sized result");
+    }
+
+    private static void UpdatedFallback()
+    {
+        using var image = new FakeImage(environmentMinute: 1380, updated: true);
+        using var service = new GameTimeService();
+        image.Write(0, [0]);
+        var result = Resolve(service, image);
+        Equal((nuint)UpdatedRefresh, result.Layout.EnvironmentRefreshRva, "incorrect environment fallback");
+        Equal((nuint)UpdatedClock, result.Layout.GameObjectRva, "incorrect clock fallback");
+        Equal(1380, result.EnvironmentMinute, "lost environment lock");
+        Equal(69, WorldMinute(image, result.Layout), "incorrect independent clock");
+        image.Write(UpdatedRefresh + 7, [0]);
+        True(!TryResolve(service, image, 100, out _), "changed fallback site was accepted");
     }
 
     private static void MovedClockGlobal()
@@ -323,12 +386,21 @@ internal static class Program
         private const uint ObjectRva = 0x10000;
         private const uint EnvironmentRva = 0x20000;
         public nint BaseAddress { get; }
-        public uint Size => 0x3716000;
+        public uint Size { get; }
         private nuint _clockRva;
 
-        public FakeImage(int environmentMinute = -1, nuint clockRva = NewClockRva)
+        public FakeImage(int environmentMinute = -1, nuint clockRva = NewClockRva, bool updated = false)
         {
-            BaseAddress = VirtualAlloc(0, Size, 0x3000, 0x04); // reserve + commit, read/write, zero initialized
+            Size = updated ? 0x39F9000u : 0x3716000u;
+            if (updated) clockRva = UpdatedClock;
+            if (OperatingSystem.IsWindows())
+                BaseAddress = VirtualAlloc(0, Size, 0x3000, 0x04); // reserve + commit, read/write, zero initialized
+            else
+            {
+                BaseAddress = Marshal.AllocHGlobal((int)Size);
+                Write(RefreshSectionRva, new byte[0x1000]);
+                Write(ClockSectionRva, new byte[0x1000]);
+            }
             if (BaseAddress == 0) throw new InvalidOperationException($"VirtualAlloc failed: {Marshal.GetLastWin32Error()}");
             _clockRva = clockRva;
             var header = new byte[0x1000];
@@ -347,8 +419,8 @@ internal static class Program
                 refresh[0] = 0x41; refresh[1] = 0xB8; refresh[6] = 0x90;
                 BinaryPrimitives.WriteInt32LittleEndian(refresh.AsSpan(2, 4), environmentMinute);
             }
-            Write((uint)RefreshRva, refresh);
-            AddClockAnchor(ClockAnchorRva, _clockRva);
+            Write(updated ? UpdatedRefresh : (uint)RefreshRva, refresh);
+            AddClockAnchor(updated ? UpdatedClockAnchor : ClockAnchorRva, _clockRva);
             Marshal.WriteInt64(Address(ObjectRva + 0x998), (long)Address(EnvironmentRva));
             SetWorldLoaded(true);
             SetClockMinute(69);
@@ -383,7 +455,11 @@ internal static class Program
             loaded ? (long)Address(ObjectRva) : 0);
         public void SetClockMinute(int value) => Marshal.WriteInt32(Address(EnvironmentRva + 0x3E80), value);
         private nint Address(nuint rva) => (nint)((nuint)BaseAddress + rva);
-        private void Write(uint rva, byte[] bytes) => Marshal.Copy(bytes, 0, Address(rva), bytes.Length);
+        public void Write(uint rva, byte[] bytes)
+        {
+            if ((ulong)rva + (uint)bytes.Length > Size) throw new ArgumentOutOfRangeException(nameof(rva));
+            Marshal.Copy(bytes, 0, Address(rva), bytes.Length);
+        }
 
         public byte[] Read(uint rva, int size)
         {
@@ -395,6 +471,11 @@ internal static class Program
 
         public void Dispose()
         {
+            if (!OperatingSystem.IsWindows())
+            {
+                Marshal.FreeHGlobal(BaseAddress);
+                return;
+            }
             if (!VirtualFree(BaseAddress, 0, 0x8000))
                 throw new InvalidOperationException($"VirtualFree failed: {Marshal.GetLastWin32Error()}");
         }

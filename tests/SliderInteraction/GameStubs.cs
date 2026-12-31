@@ -19,6 +19,7 @@ public sealed class GameTimeService : IDisposable
     public static GameTimeService Latest { get; private set; } = null!;
     public static GameState InitialState { get; set; } = new(true, true, 1, 1, -1, -1, 1);
     public ConcurrentQueue<int> AppliedMinutes { get; } = new();
+    public Func<int, OperationResult>? ChangeHandler { get; set; }
     private readonly object _stateLock = new();
     private GameState _state = InitialState;
     private Func<GameState>? _probeHandler;
@@ -66,9 +67,11 @@ public sealed class GameTimeService : IDisposable
     public OperationResult Apply(GameState state, int minute)
     {
         AppliedMinutes.Enqueue(minute);
+        if (ChangeHandler is not null) return ChangeHandler(minute);
+        State = state with { EnvironmentMinute = minute };
         return new(true, "Test apply");
     }
-    public OperationResult Restore(GameState state) => new(true, "Test restore");
+    public OperationResult Restore(GameState state) => Apply(state, -1);
     public void Dispose() => Interlocked.Increment(ref _disposeCount);
 }
 

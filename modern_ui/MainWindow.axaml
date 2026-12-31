@@ -9,7 +9,7 @@
   <Border x:Name="WindowFrame" BorderBrush="{DynamicResource LineBrush}" BorderThickness="1"
           CornerRadius="8" ClipToBounds="True"
           Margin="{ReflectionBinding OffScreenMargin, RelativeSource={RelativeSource AncestorType=Window}}">
-  <Grid RowDefinitions="58,*">
+  <Grid RowDefinitions="58,*,Auto">
     <Border x:Name="WindowTitleBar" Background="#101012" BorderBrush="{DynamicResource LineBrush}"
             BorderThickness="0,0,0,1" CornerRadius="8,8,0,0">
     <Grid ColumnDefinitions="*,Auto">
@@ -187,7 +187,7 @@
           </Grid>
         </StackPanel>
 
-        <Button Classes="restore" Click="Restore_Click" Focusable="False" IsTabStop="False"
+        <Button x:Name="RestoreButton" Classes="restore" Click="Restore_Click" Focusable="False" IsTabStop="False"
                 AutomationProperties.Name="恢复原样，跟随游戏环境">
           <Grid ColumnDefinitions="Auto,*,Auto">
             <Viewbox Width="17" Height="17" Margin="0,0,10,0" VerticalAlignment="Center">
@@ -200,13 +200,13 @@
             <TextBlock Grid.Column="2" Text="跟随游戏环境" Classes="caption" FontSize="11" VerticalAlignment="Center" />
           </Grid>
         </Button>
-        <Border x:Name="InlineMessage" IsVisible="False" Background="#251D1F"
-                BorderBrush="#66434A" BorderThickness="1" CornerRadius="9" Padding="12,9">
-          <TextBlock x:Name="InlineMessageText" FontSize="12" TextWrapping="Wrap" />
-        </Border>
       </StackPanel>
     </ScrollViewer>
-    <Border x:Name="UpdateOverlay" Grid.Row="1" IsVisible="False" Background="#E609090B"
+    <Border x:Name="InlineMessage" Grid.Row="2" IsVisible="False" Background="#251D1F"
+            BorderBrush="#66434A" BorderThickness="1" CornerRadius="9" Padding="12,9" Margin="25,0,25,12">
+      <TextBlock x:Name="InlineMessageText" FontSize="12" TextWrapping="Wrap" />
+    </Border>
+    <Border x:Name="UpdateOverlay" Grid.Row="1" Grid.RowSpan="2" IsVisible="False" Background="#E609090B"
             Padding="25,16" KeyboardNavigation.TabNavigation="Cycle">
       <Border Classes="card" Padding="22,18" MaxWidth="550" VerticalAlignment="Center">
         <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">

@@ -46,7 +46,9 @@ public sealed class GameTimeService : IDisposable
 
     private static readonly GameLayout[] KnownLayouts =
     {
-        // ETS2 1.62.x (verified on 1.62.1.0)
+        // ETS2 1.62.4.2s win_x64 (rev. 25ba9cb527ff)
+        new(0x3717168, 0x4F1776, RequirePostAnchor: true),
+        // ETS2 1.62.1.0
         new(0x3714F30, 0x4F1526, RequirePostAnchor: true),
         // ETS2 1.61.x
         new(0x36AE6D8, 0x4E5FA6, RequirePostAnchor: false),
@@ -165,68 +167,55 @@ public sealed class GameTimeService : IDisposable
         }
     }
 
-    public OperationResult Apply(GameState state, int minute)
-    {
-        if (!state.Alive || !state.Patchable || state.ExeBase == 0 || state.EnvironmentRefreshRva == 0)
-            return new(false, "当前 ETS2 状态不可写入。");
-        if (minute is < 0 or >= DayMinutes)
-            return new(false, "时间值超出范围。");
-        var handle = OpenProcess(ProcessAccess.QueryInformation | ProcessAccess.VmRead |
-                                 ProcessAccess.VmWrite | ProcessAccess.VmOperation,
-                                 false, state.Pid);
-        if (handle == 0) return new(false, "无法打开 ETS2 进程，请以管理员运行。");
-        try
-        {
-            var address = (nuint)state.ExeBase + state.EnvironmentRefreshRva;
-            if (!ReadExact(handle, address, 7, out var current))
-                return new(false, "读取游戏代码失败。");
-            var next = MakePatch(minute);
-            if (current.SequenceEqual(next))
-                return new(true, $"环境已切到 {FormatMinute(minute)}。\n无需重复写入。");
-            if (!IsKnownCode(current))
-                return new(false, "游戏代码特征不匹配，已停止写入。");
-            var threads = SuspendProcessThreads(state.Pid);
-            if (threads.Count == 0) return new(false, "暂停 ETS2 渲染线程失败。");
-            try
-            {
-                if (!ReadExact(handle, address, 7, out current) || !IsKnownCode(current))
-                    return new(false, "写入前校验失败，未修改游戏代码。");
-                return WriteBytes(handle, address, next)
-                    ? new(true, $"环境已切到 {FormatMinute(minute)}。\n时钟不变 · 仅本机可见")
-                    : new(false, "写入失败，游戏代码未完成更新。");
-            }
-            finally { ResumeProcessThreads(threads); }
-        }
-        finally { CloseHandle(handle); }
-    }
+    public OperationResult Apply(GameState state, int minute) =>
+        minute is < 0 or >= DayMinutes
+            ? new(false, "时间值超出范围。")
+            : ChangeEnvironment(state, minute);
 
-    public OperationResult Restore(GameState state)
+    public OperationResult Restore(GameState state) => ChangeEnvironment(state, -1);
+
+    private OperationResult ChangeEnvironment(GameState state, int minute)
     {
         if (!state.Alive || !state.Patchable || state.ExeBase == 0 || state.EnvironmentRefreshRva == 0)
-            return new(false, "当前 ETS2 状态不可恢复。");
-        var handle = OpenProcess(ProcessAccess.QueryInformation | ProcessAccess.VmRead |
-                                 ProcessAccess.VmWrite | ProcessAccess.VmOperation,
-                                 false, state.Pid);
-        if (handle == 0) return new(false, "无法打开 ETS2 进程，请以管理员运行。");
-        try
+            return new(false, "当前 ETS2 状态不支持切换环境。");
+
+        // Use the same session and signature requirements as the probe that
+        // supplied this state. A timer tick must not replace them mid-operation.
+        lock (_probeLock)
         {
+            if (_disposed || state.Pid == 0 || _cachedPid != state.Pid || _cachedBase != state.ExeBase ||
+                _cachedLayout.EnvironmentRefreshRva != state.EnvironmentRefreshRva)
+                return new(false, "游戏已重新连接，请稍后重试。");
+
+            using var process = new SafeProcessHandle(OpenProcess(ProcessAccess.QueryInformation | ProcessAccess.VmRead |
+                ProcessAccess.VmWrite | ProcessAccess.VmOperation, false, state.Pid), ownsHandle: true);
+            if (process.IsInvalid)
+                return new(false, $"无法打开 ETS2 进行切换（Windows 错误 {Marshal.GetLastWin32Error()}）。");
+            if (_processHandle is not null && WaitForSingleObject(_processHandle, 0) != WaitTimeout)
+                return new(false, "游戏已退出，请重新连接。");
+
+            var handle = process.DangerousGetHandle();
             var address = (nuint)state.ExeBase + state.EnvironmentRefreshRva;
-            if (!ReadExact(handle, address, 7, out var current))
-                return new(false, "读取游戏代码失败。");
-            if (current.SequenceEqual(Original))
-                return new(true, "游戏原始环境代码已经恢复。");
-            if (!IsKnownCode(current)) return new(false, "代码特征不匹配，未执行恢复。");
+            var requireAnchor = _cachedLayout.RequirePostAnchor;
+            if (!TryInspectRefreshSite(handle, address, requireAnchor, out var current))
+                return new(false, "无法确认 ETS2 环境位置，未执行切换。");
+            if (current == minute)
+                return new(true, minute < 0 ? "游戏环境已经恢复。" : $"环境已锁定 {FormatMinute(minute)}。");
+
+            var next = minute < 0 ? Original : MakePatch(minute);
             var threads = SuspendProcessThreads(state.Pid);
-            if (threads.Count == 0) return new(false, "暂停 ETS2 渲染线程失败。");
+            if (threads.Count == 0) return new(false, "无法暂停 ETS2 线程，未执行切换。");
             try
             {
-                return WriteBytes(handle, address, Original)
-                    ? new(true, "已恢复原样，天空/光照重新跟随游戏时间。")
-                    : new(false, "恢复失败，游戏代码未完成更新。");
+                if (!TryInspectRefreshSite(handle, address, requireAnchor, out var before) || before != current)
+                    return new(false, "游戏环境在切换前已改变，请重试。");
+                var error = WriteBytes(handle, address, next);
+                if (error is not null) return new(false, error);
+                return new(true, minute < 0 ? "已恢复原样，天空和光照重新跟随游戏时间。"
+                                            : $"环境已切到 {FormatMinute(minute)}。");
             }
             finally { ResumeProcessThreads(threads); }
         }
-        finally { CloseHandle(handle); }
     }
 
     private bool TryResolveLayout(nint handle, nuint baseAddress, uint moduleSize, uint pid,
@@ -280,7 +269,8 @@ public sealed class GameTimeService : IDisposable
 
         foreach (var candidate in KnownLayouts)
         {
-            if (moduleSize != 0 && candidate.EnvironmentRefreshRva + 14 > moduleSize)
+            if (moduleSize != 0 && (candidate.EnvironmentRefreshRva + 14 > moduleSize ||
+                                    candidate.GameObjectRva + (nuint)IntPtr.Size > moduleSize))
                 continue;
             if (TryInspectRefreshSite(handle, baseAddress + candidate.EnvironmentRefreshRva,
                                       candidate.RequirePostAnchor, out environmentMinute))
@@ -480,8 +470,6 @@ public sealed class GameTimeService : IDisposable
         return false;
     }
 
-    private static bool IsKnownCode(ReadOnlySpan<byte> bytes) => TryParseRefreshCode(bytes, out _);
-
     private static string FormatMinute(int minute) => $"{minute / 60:00}:{minute % 60:00}";
 
     private static uint FindProcessId()
@@ -534,18 +522,29 @@ public sealed class GameTimeService : IDisposable
         !bytes.IsEmpty && ReadProcessMemory(process, (nint)address,
             ref MemoryMarshal.GetReference(bytes), (nuint)bytes.Length, out var read) && read == (nuint)bytes.Length;
 
-    private static bool WriteBytes(nint process, nuint address, byte[] bytes)
+    private static string? WriteBytes(nint process, nuint address, byte[] bytes)
     {
-        if (!VirtualProtectEx(process, (nint)address, (nuint)bytes.Length,
-                              PageExecuteReadWrite, out var oldProtect)) return false;
+        var length = (nuint)bytes.Length;
+        if (!VirtualProtectEx(process, (nint)address, length, PageExecuteReadWrite, out var oldProtect))
+            return $"无法修改 ETS2 环境（Windows 错误 {Marshal.GetLastWin32Error()}）。";
+        string? error = null;
         try
         {
-            if (!WriteProcessMemory(process, (nint)address, bytes, bytes.Length, out var written) || written != bytes.Length)
-                return false;
-            FlushInstructionCache(process, (nint)address, (nuint)bytes.Length);
-            return ReadExact(process, address, bytes.Length, out var verify) && verify.SequenceEqual(bytes);
+            if (!WriteProcessMemory(process, (nint)address, bytes, length, out var written))
+                error = $"环境写入失败（Windows 错误 {Marshal.GetLastWin32Error()}）。";
+            else if (written != length)
+                error = "环境写入不完整，请重启 ETS2。";
+            else if (!FlushInstructionCache(process, (nint)address, length))
+                error = $"环境刷新失败（Windows 错误 {Marshal.GetLastWin32Error()}）。";
         }
-        finally { VirtualProtectEx(process, (nint)address, (nuint)bytes.Length, oldProtect, out _); }
+        finally
+        {
+            if (!VirtualProtectEx(process, (nint)address, length, oldProtect, out _))
+                error = $"无法还原内存保护（Windows 错误 {Marshal.GetLastWin32Error()}），请重启 ETS2。";
+        }
+        if (error is not null) return error;
+        return ReadExact(process, address, bytes.Length, out var verify) && verify.SequenceEqual(bytes)
+            ? null : "环境写入后校验失败，请检查游戏状态。";
     }
 
     private static List<nint> SuspendProcessThreads(uint pid)
@@ -651,7 +650,7 @@ public sealed class GameTimeService : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool ReadProcessMemory(nint process, nint address, ref byte buffer, nuint size, out nuint read);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool WriteProcessMemory(nint process, nint address, byte[] buffer, int size, out int written);
+    private static extern bool WriteProcessMemory(nint process, nint address, byte[] buffer, nuint size, out nuint written);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool VirtualProtectEx(nint process, nint address, nuint size,
                                                 uint protection, out uint oldProtection);

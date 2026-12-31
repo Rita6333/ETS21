@@ -14,6 +14,12 @@ original and patched environment code, cached empty-world recovery, conflicting
 signatures, process/base/size cache identity, historical offset fallback, failed
 scan retry delay, zero-allocation cached reads and concurrent session disposal.
 
+The 1.62.4.2s fixture moves both locations. It checks day, night, the two
+boundary minutes, restoration, altered code and the Windows x64 byte-count
+declaration. The full Windows run also checks the fallback with an unreadable
+image header. To run only the portable checks on macOS, Linux or Windows, use
+`dotnet run --project tests/GameTimeResolution -c Release -- --portable`.
+
 From the workspace root:
 
 ```powershell
